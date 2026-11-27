@@ -1,16 +1,13 @@
 package nakis
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -215,19 +212,19 @@ func (s *Service) serve(ctx context.Context, mc *Tunnel, source M.Socksaddr, onC
 var errTurnedAway = errors.New("turned away")
 
 func (s *Service) admit(ctx context.Context, mc *Tunnel, source M.Socksaddr) (*serviceUser, error) {
-	frame, prefix, err := mc.ReadFirst(s.opts.IdleTimeout, min(s.opts.HandshakeTimeout, firstBody))
+	frame, _, err := mc.ReadFirst(s.opts.IdleTimeout, min(s.opts.HandshakeTimeout, firstBody))
 	if err != nil {
 		return nil, err
 	}
 	if frame == nil {
 		s.refuse(ctx, source, errors.New("not a nakis frame"))
-		s.decoy(mc, prefix)
+		s.quietClose(mc)
 		return nil, errTurnedAway
 	}
 	if len(frame) < ProofSize {
 		PutBuf(frame)
 		s.refuse(ctx, source, ErrBadMac)
-		s.decoy(mc, nil)
+		s.quietClose(mc)
 		return nil, errTurnedAway
 	}
 	var matched *serviceUser
@@ -245,7 +242,7 @@ func (s *Service) admit(ctx context.Context, mc *Tunnel, source M.Socksaddr) (*s
 	if matched == nil {
 		PutBuf(frame)
 		s.refuse(ctx, source, verdict)
-		s.decoy(mc, nil)
+		s.quietClose(mc)
 		return nil, errTurnedAway
 	}
 	if len(frame) == ProofSize {
@@ -334,8 +331,14 @@ func (s *Service) serveOne(ctx context.Context, mc *Tunnel, source M.Socksaddr) 
 func (s *Service) serveStream(ctx context.Context, mc *Tunnel, source M.Socksaddr, destination M.Socksaddr) bool {
 	s.logger.DebugContext(ctx, "stream from ", source, " to ", destination)
 	target, user := newDuplex(destination, source)
-	go s.opts.Handler.NewConnectionEx(ctx, user, source, destination, func(error) { _ = user.Close() })
-	clean := newBridge(s, mc, target, tlsLike(strconv.Itoa(int(destination.Port)))).run()
+	br := newBridge(s, mc, target, tlsLike(strconv.Itoa(int(destination.Port))))
+	go s.opts.Handler.NewConnectionEx(ctx, user, source, destination, func(err error) {
+		if err != nil {
+			br.refuse(err)
+		}
+		_ = user.Close()
+	})
+	clean := br.run()
 	_ = target.Close()
 	_ = user.Close()
 	return clean
@@ -610,46 +613,48 @@ var httpMethods = []string{"GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "OPTIONS
 
 const decoyWelcome = "<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n<style>\nhtml { color-scheme: light dark; }\nbody { width: 35em; margin: 0 auto;\nfont-family: Tahoma, Verdana, Arial, sans-serif; }\n</style>\n</head>\n<body>\n<h1>Welcome to nginx!</h1>\n<p>If you see this page, the nginx web server is successfully installed and\nworking. Further configuration is required.</p>\n\n<p>For online documentation and support please refer to\n<a href=\"http://nginx.org/\">nginx.org</a>.<br/>\nCommercial support is available at\n<a href=\"http://nginx.com/\">nginx.com</a>.</p>\n\n<p><em>Thank you for using nginx.</em></p>\n</body>\n</html>\n"
 
-func errorPage(code int, text string) string {
-	return fmt.Sprintf("<html>\r\n<head><title>%d %s</title></head>\r\n<body>\r\n<center><h1>%d %s</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n", code, text, code, text)
+func (s *Service) quietClose(mc *Tunnel) {
+	_ = mc.Conn.SetReadDeadline(time.Now().Add(drainWait))
+	_, _ = io.CopyN(io.Discard, mc.rd, drainMax)
 }
 
-func decoyReply(head []byte) []byte {
-	line := string(head)
-	if i := strings.Index(line, "\r\n"); i >= 0 {
-		line = line[:i]
-	}
-	status, text, body, isHead := 400, "Bad Request", errorPage(400, "Bad Request"), false
-	for _, m := range httpMethods {
-		if strings.HasPrefix(line, m) {
-			isHead = m == "HEAD "
-			if strings.HasPrefix(line[len(m):], "/ ") || strings.HasPrefix(line[len(m):], "/index.html ") {
-				status, text, body = 200, "OK", decoyWelcome
-			} else {
-				status, text, body = 404, "Not Found", errorPage(404, "Not Found")
-			}
-			break
+func oopsText(err error) string {
+	var dns *net.DNSError
+	var errno syscall.Errno
+	var ne net.Error
+	switch {
+	case errors.As(err, &dns) && dns.IsNotFound:
+		return "name not found"
+	case errors.As(err, &dns):
+		return "name lookup failed"
+	case errors.As(err, &errno):
+		switch errno {
+		case syscall.ECONNREFUSED:
+			return "connection refused"
+		case syscall.ENETUNREACH, syscall.EHOSTUNREACH:
+			return "unreachable"
+		case syscall.ETIMEDOUT:
+			return "timed out"
 		}
+	case errors.As(err, &ne) && ne.Timeout(), errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
 	}
-	var out bytes.Buffer
-	fmt.Fprintf(&out, "HTTP/1.1 %d %s\r\nServer: nginx\r\nDate: %s\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		status, text, time.Now().UTC().Format(http.TimeFormat), len(body))
-	if !isHead {
-		out.WriteString(body)
-	}
-	return out.Bytes()
+	return "connect failed"
 }
 
-func (s *Service) decoy(mc *Tunnel, prefix []byte) {
-	_ = mc.Conn.SetDeadline(time.Now().Add(decoyWait))
-	head := append([]byte(nil), prefix...)
-	buf := make([]byte, 1024)
-	for len(head) < decoyHead && !bytes.Contains(head, []byte("\r\n\r\n")) {
-		n, err := mc.rd.Read(buf)
-		head = append(head, buf[:n]...)
-		if err != nil {
-			break
-		}
+func (n *bridge) refuse(err error) {
+	n.wMu.Lock()
+	defer n.wMu.Unlock()
+	if n.greeted || n.broken.Load() {
+		return
 	}
-	_, _ = mc.Conn.Write(decoyReply(head))
+	n.greeted = true
+	msg := oopsText(err)
+	wire := GetBuf(Headroom + 3 + len(msg))
+	defer PutBuf(wire)
+	wire[Headroom] = RespError
+	wire[Headroom+1] = errnoOf(err)
+	wire[Headroom+2] = byte(len(msg))
+	copy(wire[Headroom+3:], msg)
+	_ = n.fail(n.tun.SendWirePad(wire, 0))
 }
