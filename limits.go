@@ -28,8 +28,8 @@ const (
 	abortWait   = 3 * time.Second
 	serverDrain = 5 * time.Second
 	firstBody   = 3 * time.Second
-	decoyWait   = time.Second
-	decoyHead   = 4096
+	drainWait   = time.Second
+	drainMax    = 4096
 )
 
 func clamp(v, lo, hi int) int { return min(max(v, lo), hi) }
