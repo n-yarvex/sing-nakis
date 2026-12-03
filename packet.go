@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -197,6 +198,53 @@ type servicePacket struct {
 	srv   *Service
 	ended sync.Once
 	endOK bool
+
+	mu       sync.Mutex
+	lastHost string
+	rev      map[netip.Addr]string
+}
+
+func (p *servicePacket) noteUplink(host string) {
+	if host == "" {
+		return
+	}
+	p.mu.Lock()
+	p.lastHost = host
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if p.rev == nil {
+			p.rev = make(map[netip.Addr]string)
+		}
+		p.rev[ip.Unmap()] = host
+	}
+	p.mu.Unlock()
+}
+
+func (p *servicePacket) rewriteDown(dest M.Socksaddr) M.Socksaddr {
+	host := dest.AddrString()
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return dest
+	}
+	ip = ip.Unmap()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rev == nil {
+		p.rev = make(map[netip.Addr]string)
+	}
+	if h, ok := p.rev[ip]; ok && h != "" {
+		return M.ParseSocksaddrHostPort(h, dest.Port)
+	}
+	if p.lastHost != "" {
+		if _, e := netip.ParseAddr(p.lastHost); e != nil {
+			p.rev[ip] = p.lastHost
+			return M.ParseSocksaddrHostPort(p.lastHost, dest.Port)
+		}
+	}
+	return dest
+}
+
+func (p *servicePacket) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	return p.packetLink.WritePacket(buffer, p.rewriteDown(destination))
 }
 
 func (s *Service) servePackets(ctx context.Context, mc *Tunnel, source M.Socksaddr) bool {
@@ -219,8 +267,9 @@ func (s *Service) servePackets(ctx context.Context, mc *Tunnel, source M.Socksad
 	}
 	_ = mc.SetReadDeadline(time.Time{})
 
-	pc := &servicePacket{packetLink: newPacketLink(mc, mc.LocalAddr()), srv: s}
+	pc := &servicePacket{packetLink: newPacketLink(mc, mc.LocalAddr()), srv: s, rev: make(map[netip.Addr]string)}
 	pc.mux = newJitterMux(s.opts.UDPJitter, func(b []byte) error { return mc.Send(nil, b) })
+	pc.noteUplink(first.host)
 	pc.deliver(M.ParseSocksaddrHostPort(first.host, first.port), data)
 	s.logger.DebugContext(ctx, "udp association from ", source, " to ", first.host, ":", first.port)
 	go s.opts.Handler.NewPacketConnectionEx(ctx, pc, source, M.ParseSocksaddrHostPort(first.host, first.port), func(error) { _ = pc.Close() })
@@ -241,6 +290,7 @@ func (p *servicePacket) consume(ctx context.Context, br *bufio.Reader, buffer []
 			break
 		}
 		p.last.Store(time.Now().UnixNano())
+		p.noteUplink(a.host)
 		p.deliver(M.ParseSocksaddrHostPort(a.host, a.port), data)
 	}
 	close(quit)
@@ -287,6 +337,54 @@ type clientPacket struct {
 	ref    *sessionRef
 	lease  *leased
 	ended  sync.Once
+
+	mu       sync.Mutex
+	lastHost string
+	rev      map[netip.Addr]string
+}
+
+func (p *clientPacket) noteDest(host string) {
+	if host == "" {
+		return
+	}
+	p.mu.Lock()
+	p.lastHost = host
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if p.rev == nil {
+			p.rev = make(map[netip.Addr]string)
+		}
+		p.rev[ip.Unmap()] = host
+	}
+	p.mu.Unlock()
+}
+
+func (p *clientPacket) rewriteFrom(from M.Socksaddr) M.Socksaddr {
+	host := from.AddrString()
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return from
+	}
+	ip = ip.Unmap()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rev == nil {
+		p.rev = make(map[netip.Addr]string)
+	}
+	if h, ok := p.rev[ip]; ok && h != "" {
+		return M.ParseSocksaddrHostPort(h, from.Port)
+	}
+	if p.lastHost != "" {
+		if _, e := netip.ParseAddr(p.lastHost); e != nil {
+			p.rev[ip] = p.lastHost
+			return M.ParseSocksaddrHostPort(p.lastHost, from.Port)
+		}
+	}
+	return from
+}
+
+func (p *clientPacket) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	p.noteDest(destination.AddrString())
+	return p.packetLink.WritePacket(buffer, destination)
 }
 
 func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -315,6 +413,10 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 		client:     c,
 		ref:        ref,
 		lease:      l,
+		rev:        make(map[netip.Addr]string),
+	}
+	if destination.IsValid() {
+		pc.noteDest(destination.AddrString())
 	}
 	ref.access.Lock()
 	ref.closer = func() { _ = pc.Close() }
@@ -372,7 +474,8 @@ func (p *clientPacket) down() {
 			return
 		}
 		p.last.Store(time.Now().UnixNano())
-		p.deliver(M.ParseSocksaddrHostPort(a.host, a.port), data)
+		from := p.rewriteFrom(M.ParseSocksaddrHostPort(a.host, a.port))
+		p.deliver(from, data)
 	}
 }
 
