@@ -9,6 +9,7 @@ import (
 	"net"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +18,10 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+
+	"github.com/n-yarvex/sing-nakis/enc"
+	"github.com/n-yarvex/sing-nakis/mux"
+	"github.com/n-yarvex/sing-nakis/ws"
 )
 
 type ClientOptions struct {
@@ -27,6 +32,11 @@ type ClientOptions struct {
 	DialOut          func(ctx context.Context, server M.Socksaddr) (net.Conn, error)
 	Handshake        func(ctx context.Context, conn net.Conn) (net.Conn, error)
 	HandshakeTimeout time.Duration
+	Transport        string
+	Security         string
+	WSPath           string
+	WSHost           string
+	Mux              mux.Config
 	RaceCount        int
 	PoolLo           int
 	PoolHi           int
@@ -38,7 +48,6 @@ type ClientOptions struct {
 	ShapeUp          []Range
 	ShapeWait        time.Duration
 	HalfCloseTimeout time.Duration
-	UDPJitter        time.Duration
 	NoWarm           bool
 }
 
@@ -48,11 +57,14 @@ type tuning struct {
 }
 
 type Client struct {
-	opts   ClientOptions
-	racer  *racer
-	pool   *idlePool
-	plan   []Range
-	logger logger.Logger
+	opts    ClientOptions
+	racer   *racer
+	pool    *idlePool
+	plan    []Range
+	logger  logger.Logger
+	enc     *enc.Client
+	mainMux *muxLink
+	udpMux  *muxLink
 
 	hinted  atomic.Bool
 	parked  atomic.Bool
@@ -153,6 +165,31 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, E.Cause(err, "invalid uuid")
 	}
+	options.Transport = strings.ToLower(strings.TrimSpace(options.Transport))
+	if options.Transport == "" {
+		options.Transport = "tcp"
+	}
+	switch options.Transport {
+	case "tcp", "ws", "nudp":
+	default:
+		return nil, E.New("transport wants tcp, ws or nudp: ", options.Transport)
+	}
+	options.Security = strings.ToLower(strings.TrimSpace(options.Security))
+	if options.Security == "" {
+		options.Security = "tls"
+	}
+	switch options.Security {
+	case "tls":
+	case "enc":
+		if options.Transport != "nudp" {
+			return nil, E.New("security enc only works with transport nudp")
+		}
+	default:
+		return nil, E.New("security wants tls or enc: ", options.Security)
+	}
+	if options.WSPath == "" {
+		options.WSPath = "/nakis"
+	}
 	if len(options.Servers) == 0 {
 		return nil, E.New("missing server")
 	}
@@ -181,11 +218,16 @@ func NewClient(options ClientOptions) (*Client, error) {
 	options.PoolMaxAge = orDuration(options.PoolMaxAge, 45*time.Second)
 	options.ShapeWait = orDuration(options.ShapeWait, 20*time.Millisecond)
 	options.HalfCloseTimeout = orDuration(options.HalfCloseTimeout, 120*time.Second)
-	options.UDPJitter = jitterSpan(options.UDPJitter)
 	if options.Context == nil {
 		options.Context = context.Background()
 	}
 
+	var encClient *enc.Client
+	if options.Security == "enc" {
+		if encClient, err = enc.ClientFor(id); err != nil {
+			return nil, E.Cause(err, "enc keys")
+		}
+	}
 	ctx, cancel := context.WithCancel(options.Context)
 	c := &Client{
 		opts:     options,
@@ -196,6 +238,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 		active:   make(map[*sessionRef]struct{}),
+		enc:      encClient,
 		tuneFast: tuning{poolHi: options.PoolHi, raceN: 10},
 		tuneMid:  tuning{poolHi: options.PoolHi, raceN: options.RaceCount},
 		tuneSlow: tuning{poolHi: min(options.PoolLo+8, options.PoolHi), raceN: 3},
@@ -211,20 +254,22 @@ func NewClient(options ClientOptions) (*Client, error) {
 		handshake: options.Handshake,
 		timeout:   options.HandshakeTimeout,
 		step:      raceStep,
+		transport: options.Transport,
+		security:  options.Security,
+		wsPath:    options.WSPath,
+		wsHost:    options.WSHost,
+		enc:       encClient,
+		muxCfg:    options.Mux,
 		spare:     c.stash,
 		book:      make(map[string]*scoreCard),
 	}
-	return c, nil
-}
-
-func jitterSpan(d time.Duration) time.Duration {
-	switch {
-	case d == 0:
-		return 8 * time.Millisecond
-	case d < 0:
-		return 0
+	if options.Transport != "tcp" {
+		c.mainMux = newMuxLink(c)
+		c.udpMux = c.mainMux
+	} else {
+		c.udpMux = newMuxLink(c)
 	}
-	return min(d, 200*time.Millisecond)
+	return c, nil
 }
 
 func (c *Client) hintOnce(err error) {
@@ -479,6 +524,12 @@ func (c *Client) Shutdown(timeout time.Duration) error {
 		}
 	}
 	c.pool.closeAll()
+	if c.mainMux != nil {
+		c.mainMux.close()
+	}
+	if c.udpMux != nil && c.udpMux != c.mainMux {
+		c.udpMux.close()
+	}
 	return nil
 }
 
@@ -551,8 +602,11 @@ func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.
 	if host == "" || destination.Port == 0 {
 		return nil, E.New("invalid destination ", destination)
 	}
-	if host == uotHost {
+	if host == nudpHost {
 		return nil, E.New("reserved destination ", host)
+	}
+	if c.racer.transport != "tcp" {
+		return c.mainMux.open(ctx, mux.KindStream, host, destination.Port)
 	}
 	app, user := newDuplex(duplexAddr("nakis-local"), destination)
 	ref, ok := c.beginSession(func() { _ = app.Close() })
@@ -639,6 +693,12 @@ type racer struct {
 	handshake func(ctx context.Context, conn net.Conn) (net.Conn, error)
 	timeout   time.Duration
 	step      time.Duration
+	transport string
+	security  string
+	wsPath    string
+	wsHost    string
+	enc       *enc.Client
+	muxCfg    mux.Config
 	spare     func(*Tunnel)
 
 	access sync.Mutex
@@ -724,21 +784,45 @@ func (r *racer) candidates() []M.Socksaddr {
 }
 
 func (r *racer) secure(ctx context.Context, raw net.Conn) (*Tunnel, error) {
-	if r.handshake == nil {
-		return WrapTunnel(raw, nil), nil
+	if r.transport == "nudp" && r.security == "enc" {
+		if _, err := raw.Write([]byte("NENC")); err != nil {
+			return nil, err
+		}
+		sc, err := r.enc.Handshake(raw)
+		if err != nil {
+			return nil, E.Cause(err, "enc handshake")
+		}
+		return WrapTunnel(sc, nil), nil
 	}
-	b := NewBatcher(raw)
-	hctx, cancel := context.WithTimeout(ctx, r.timeout)
-	tc, err := r.handshake(hctx, b)
-	cancel()
-	if err != nil {
-		return nil, E.Cause(err, "tls handshake")
+	var (
+		conn net.Conn = raw
+		b    *Batcher
+		bind []byte
+	)
+	if r.handshake != nil {
+		b = NewBatcher(raw)
+		hctx, cancel := context.WithTimeout(ctx, r.timeout)
+		tc, err := r.handshake(hctx, b)
+		cancel()
+		if err != nil {
+			return nil, E.Cause(err, "tls handshake")
+		}
+		bind, err = ExportBinding(tc)
+		if err != nil {
+			return nil, err
+		}
+		conn = tc
 	}
-	bind, err := ExportBinding(tc)
-	if err != nil {
-		return nil, err
+	if r.transport == "ws" {
+		wc, err := ws.Dial(conn, r.wsHost, r.wsPath)
+		if err != nil {
+			return nil, err
+		}
+		mc := WrapTunnel(wc, nil)
+		mc.bind = bind
+		return mc, nil
 	}
-	mc := WrapTunnel(tc, b)
+	mc := WrapTunnel(conn, b)
 	mc.bind = bind
 	return mc, nil
 }

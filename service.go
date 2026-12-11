@@ -2,6 +2,7 @@ package nakis
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"github.com/n-yarvex/sing-nakis/mux"
 )
 
 type Handler interface {
@@ -45,7 +48,7 @@ type ServiceOptions struct {
 	MaxQueue         int
 	DisableUDP       bool
 	UDPIdleTimeout   time.Duration
-	UDPJitter        time.Duration
+	Mux              mux.Config
 }
 
 type serviceUser struct {
@@ -61,6 +64,8 @@ type Service struct {
 	skewNote atomic.Bool
 	turnNote atomic.Bool
 	turned   atomic.Int64
+
+	muxCfg mux.Config
 
 	access  sync.Mutex
 	tunnels map[*Tunnel]struct{}
@@ -83,10 +88,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	options.MergePack = clamp(orInt(options.MergePack, 20*1024), 1024, FrameCap)
 	options.MaxQueue = clamp(orInt(options.MaxQueue, 4*1024*1024), 64*1024, 256*1024*1024)
 	options.UDPIdleTimeout = orDuration(options.UDPIdleTimeout, 300*time.Second)
-	options.UDPJitter = jitterSpan(options.UDPJitter)
 	s := &Service{
 		opts:    options,
 		logger:  options.Logger,
+		muxCfg:  options.Mux,
 		tunnels: make(map[*Tunnel]struct{}),
 	}
 	if err := s.UpdateUsers(options.Users); err != nil {
@@ -162,6 +167,16 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 			return err
 		}
 		mc.bind = bind
+	} else {
+		if tc, ok := secured.(*tls.Conn); ok {
+			if err := tc.HandshakeContext(ctx); err != nil {
+				_ = secured.Close()
+				return err
+			}
+		}
+		if bind, err := ExportBinding(secured); err == nil {
+			mc.bind = bind
+		}
 	}
 	if !s.track(mc) {
 		_ = mc.Close()
@@ -321,8 +336,8 @@ func (s *Service) serveOne(ctx context.Context, mc *Tunnel, source M.Socksaddr) 
 	}
 	_ = mc.SetReadDeadline(time.Time{})
 
-	if string(host) == uotHost {
-		return s.servePackets(ctx, mc, source), nil
+	if string(host) == nudpHost {
+		return s.serveNudp(ctx, mc, source), nil
 	}
 	destination := M.ParseSocksaddrHostPort(string(host), binary.BigEndian.Uint16(pb))
 	return s.serveStream(ctx, mc, source, destination), nil

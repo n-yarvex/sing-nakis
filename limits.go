@@ -10,12 +10,8 @@ const (
 )
 
 const (
-	uotHost     = "udp.nakis.arpa"
-	udpQueueMax = 1 << 20
-	udpBatchMax = 32 << 10
+	nudpHost    = "nudp.nakis.arpa"
 	udpPadMax   = 400
-	udpTick     = 10 * time.Second
-	udpGiveUp   = 50
 	udpRecvCap  = 256
 )
 

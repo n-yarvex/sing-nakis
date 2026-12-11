@@ -4,14 +4,14 @@ Nakis for [sing](https://github.com/SagerNet/sing): a client and a service that 
 [nakis](https://github.com/n-yarvex/nakis) wire protocol and plug into sing-box as an
 outbound and an inbound.
 
-The wire logic is the same as the standalone nakis: 
-
 ```go
 client, err := nakis.NewClient(nakis.ClientOptions{
 	UUID:      uuid,
 	Servers:   []M.Socksaddr{server},
 	DialOut:   dial,
 	Handshake: handshake,
+	Transport: "nudp",
+	Security:  "tls",
 })
 client.Start()
 conn, err := client.DialContext(ctx, destination)
@@ -27,14 +27,50 @@ service, err := nakis.NewService(nakis.ServiceOptions{
 err = service.NewConnection(ctx, conn, source, onClose)
 ```
 
+## Transports
+
+`ClientOptions.Transport` is `tcp`, `ws` or `nudp`.
+
+- `tcp`: the original pool, race and single-session tunnel. UDP opens a separate NUDP
+  tunnel automatically.
+- `ws`: RFC 6455 over the TLS connection supplied by `Handshake`; everything runs on
+  tsumux.
+- `nudp`: tsumux directly. TCP and UDP both use mux streams.
+
+`ClientOptions.Security` is `tls` or `enc`. `enc` is only allowed with `nudp`, and it
+replaces `Handshake`: the client derives its X25519 keys from the UUID and speaks the
+the enc session layer directly. TLS still uses the caller's `Handshake` and the
+`nakis/bind` exporter.
+
+`ClientOptions.Mux` tunes tsumux. Zero values use the nakis defaults.
+
+## Server
+
+The service accepts the magic `nudp.nakis.arpa` hello and turns the connection into a
+tsumux server: kind 0 streams go to `NewConnectionEx`, kind 1 datagram streams go to
+`NewPacketConnectionEx`. TCP tunnels keep the old one-session-per-connection path.
+
 ## Notes
 
-* TLS is required on both sides, and only the standard library stack works. The client proof is bound to the TLS exporter, so uTLS and Reality are rejected at initialisation.
-* UDP uses nakis' own tunnel mode; uot is not involved.
-* The server never dials anything itself: targets go through the router, so rules, DNS and private address policy are sing-box's.
+* TLS is required for `tcp` and `ws`, and only the standard library stack works. The
+  client proof is bound to the TLS exporter, so uTLS and Reality are rejected at
+  initialisation.
+* UDP no longer uses the old UoT record stream or the jitter queue. Each destination
+  host gets a mux datagram stream and, on the server, its own UDP socket; replies carry
+  the original host and port. This keeps two names that resolve to the same IP:port
+  isolated, while one name keeps cone-NAT behaviour across ports.
+* The server never dials anything itself: targets go through the router, so rules, DNS
+  and private address policy are sing-box's.
 * No client metadata, no fingerprintable defaults in the protocol.
-* Zero values in the options mean the same defaults as nakis. Negative values turn a numeric knob off where that makes sense.
+* Zero values in the options mean the same defaults as nakis. Negative values turn a
+  numeric knob off where that makes sense.
+
+## Third-party code
+
+`mux`, `ws` and `enc` are carried from nakis.
 
 ## Tests
 
-We have run the regular tests (TCP, UDP, large data) and passed with goleak and -race testing. The sing-box tests were run on Linux only, and no benchmark data is included here, nor are any claims made about detection (censorship) resistance.
+`go test ./...` covers the packages; the client was also checked end to end against a
+nakis server for tcp, ws, nudp(tls) and nudp(enc), TCP and UDP, including an 8 MiB
+transfer.
