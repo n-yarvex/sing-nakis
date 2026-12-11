@@ -27,6 +27,16 @@ service, err := nakis.NewService(nakis.ServiceOptions{
 err = service.NewConnection(ctx, conn, source, onClose)
 ```
 
+## Layout
+
+- `nakis.go` — the public facade: only type aliases and `NewClient` / `NewService` / `ExportBinding`.
+- `internal/nakis/` — client, service, wire, proof, UDP, mux glue and session helpers.
+- `internal/ws/`, `internal/enc/` — the WebSocket adapter and the PSK security layer.
+- `mux/` — tsumux; it is public because `ClientOptions.Mux` exposes `mux.Config`.
+
+The facade keeps `github.com/n-yarvex/sing-nakis` source-compatible while the
+implementation is no longer one flat directory.
+
 ## Transports
 
 `ClientOptions.Transport` is `tcp`, `ws` or `nudp`.

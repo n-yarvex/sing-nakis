@@ -19,9 +19,9 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 
-	"github.com/n-yarvex/sing-nakis/enc"
+	"github.com/n-yarvex/sing-nakis/internal/enc"
 	"github.com/n-yarvex/sing-nakis/mux"
-	"github.com/n-yarvex/sing-nakis/ws"
+	"github.com/n-yarvex/sing-nakis/internal/ws"
 )
 
 type ClientOptions struct {
