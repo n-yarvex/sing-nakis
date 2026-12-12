@@ -181,11 +181,15 @@ func NewClient(options ClientOptions) (*Client, error) {
 	switch options.Security {
 	case "tls":
 	case "enc":
-		if options.Transport != "nudp" && options.Transport != "ws" {
-			return nil, E.New("security enc only works with transport ws or nudp")
+		if options.Transport != "nudp" {
+			return nil, E.New("security enc only works with transport nudp")
+		}
+	case "uuid":
+		if options.Transport != "ws" {
+			return nil, E.New("security uuid only works with transport ws")
 		}
 	default:
-		return nil, E.New("security wants tls or enc: ", options.Security)
+		return nil, E.New("security wants tls, enc or uuid: ", options.Security)
 	}
 	if options.WSPath == "" {
 		options.WSPath = "/nakis"
@@ -818,17 +822,8 @@ func (r *racer) secure(ctx context.Context, raw net.Conn) (*Tunnel, error) {
 		if err != nil {
 			return nil, err
 		}
-		if r.security == "enc" {
-			if _, err := wc.Write([]byte("NENC")); err != nil {
-				_ = wc.Close()
-				return nil, err
-			}
-			sc, err := r.enc.Handshake(wc)
-			if err != nil {
-				_ = wc.Close()
-				return nil, E.Cause(err, "enc handshake")
-			}
-			return WrapTunnel(sc, nil), nil
+		if r.security == "uuid" {
+			bind = nil
 		}
 		mc := WrapTunnel(wc, nil)
 		mc.bind = bind
