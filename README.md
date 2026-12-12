@@ -47,15 +47,16 @@ implementation is no longer one flat directory.
   nil); everything runs on tsumux.
 - `nudp`: tsumux directly. TCP and UDP both use mux streams.
 
-`ClientOptions.Security` is `tls` or `enc`. `enc` works with `ws` or `nudp`:
+`ClientOptions.Security` is `tls`, `enc` or `uuid`:
 
-- `nudp`: raw NENC handshake on the TCP stream.
-- `ws`: WebSocket upgrade first, then NENC inside the binary stream. `Handshake` is
-  optional and, when set, only wraps the WebSocket in outer TLS (for example a
-  Cloudflare WSS endpoint). No `nakis/bind` exporter is used.
+- `enc` is only for `nudp`: raw NENC handshake on the TCP stream.
+- `uuid` is only for `ws`: after the WebSocket upgrade the normal Proof/Hello is sent
+  with an empty binding. `Handshake` is optional and, when set, only wraps the
+  WebSocket in outer TLS (for example a Cloudflare WSS endpoint). No `nakis/bind`
+  exporter is used.
 
-The client derives its X25519 keys from the UUID. TLS still uses the caller's
-`Handshake` and the `nakis/bind` exporter.
+The client derives its X25519 keys from the UUID. TLS-mode `ws` still uses the
+caller's `Handshake` and the `nakis/bind` exporter.
 
 `ClientOptions.Mux` tunes tsumux. Zero values use the nakis defaults.
 
@@ -67,9 +68,9 @@ tsumux server: kind 0 streams go to `NewConnectionEx`, kind 1 datagram streams g
 
 ## Notes
 
-* TLS is required for `tcp` and TLS-mode `ws`; `ws + enc` may run over plain WS. The
+* TLS is required for `tcp` and TLS-mode `ws`; `ws + uuid` may run over plain WS. The
   TLS-mode proof is bound to the exporter, so uTLS and Reality are rejected at
-  initialisation. The service side still accepts TCP/NUDP only; `ws + enc` is a
+  initialisation. The service side still accepts TCP/NUDP only; `ws + uuid` is a
   client transport for WSS endpoints such as Cloudflare Workers.
 * UDP no longer uses the old UoT record stream or the jitter queue. Each destination
   host gets a mux datagram stream and, on the server, its own UDP socket; replies carry
