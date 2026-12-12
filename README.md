@@ -43,14 +43,19 @@ implementation is no longer one flat directory.
 
 - `tcp`: the original pool, race and single-session tunnel. UDP opens a separate NUDP
   tunnel automatically.
-- `ws`: RFC 6455 over the TLS connection supplied by `Handshake`; everything runs on
-  tsumux.
+- `ws`: RFC 6455 over the TLS connection supplied by `Handshake` (or plain if it is
+  nil); everything runs on tsumux.
 - `nudp`: tsumux directly. TCP and UDP both use mux streams.
 
-`ClientOptions.Security` is `tls` or `enc`. `enc` is only allowed with `nudp`, and it
-replaces `Handshake`: the client derives its X25519 keys from the UUID and speaks the
-the enc session layer directly. TLS still uses the caller's `Handshake` and the
-`nakis/bind` exporter.
+`ClientOptions.Security` is `tls` or `enc`. `enc` works with `ws` or `nudp`:
+
+- `nudp`: raw NENC handshake on the TCP stream.
+- `ws`: WebSocket upgrade first, then NENC inside the binary stream. `Handshake` is
+  optional and, when set, only wraps the WebSocket in outer TLS (for example a
+  Cloudflare WSS endpoint). No `nakis/bind` exporter is used.
+
+The client derives its X25519 keys from the UUID. TLS still uses the caller's
+`Handshake` and the `nakis/bind` exporter.
 
 `ClientOptions.Mux` tunes tsumux. Zero values use the nakis defaults.
 
@@ -62,9 +67,10 @@ tsumux server: kind 0 streams go to `NewConnectionEx`, kind 1 datagram streams g
 
 ## Notes
 
-* TLS is required for `tcp` and `ws`, and only the standard library stack works. The
-  client proof is bound to the TLS exporter, so uTLS and Reality are rejected at
-  initialisation.
+* TLS is required for `tcp` and TLS-mode `ws`; `ws + enc` may run over plain WS. The
+  TLS-mode proof is bound to the exporter, so uTLS and Reality are rejected at
+  initialisation. The service side still accepts TCP/NUDP only; `ws + enc` is a
+  client transport for WSS endpoints such as Cloudflare Workers.
 * UDP no longer uses the old UoT record stream or the jitter queue. Each destination
   host gets a mux datagram stream and, on the server, its own UDP socket; replies carry
   the original host and port. This keeps two names that resolve to the same IP:port
